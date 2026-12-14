@@ -7,9 +7,11 @@ from sklearn.metrics import average_precision_score, confusion_matrix
 from src.molecules import morgan_fingerprint
 from src.modeling import (
     _make_estimators, _scaffold_split, apply_threshold_policy,
-    select_f1_threshold, select_precision_threshold, train_from_csv,
+    select_f1_threshold, select_precision_threshold, select_recall_threshold,
+    train_from_csv,
     save_artifact,
     select_model_at_precision,
+    select_model_at_recall,
     inhibition_scores, _make_representation_estimators,
     _make_tuning_estimators,
 )
@@ -155,6 +157,85 @@ def test_precision_policy_rejects_invalid_target(target):
         select_precision_threshold([0, 1], [0.1, 0.9], target)
 
 
+def test_recall_policy_maximizes_precision_within_constraint():
+    labels = np.array([1, 1, 1, 1, 0, 0])
+    scores = np.array([0.9, 0.8, 0.7, 0.4, 0.85, 0.1])
+
+    selected = select_recall_threshold(labels, scores, min_recall=0.75)
+
+    assert selected["threshold"] == 0.4
+    assert selected["recall"] == 1.0
+    assert selected["precision"] == 0.8
+    assert selected["min_recall"] == 0.75
+    assert selected["source"] == "training_scaffold_oof"
+    assert selected["criterion"] == "recall"
+
+
+@pytest.mark.parametrize("target", [0, -0.1, 1.1, np.nan])
+def test_recall_policy_rejects_invalid_target(target):
+    with pytest.raises(ValueError, match="min_recall"):
+        select_recall_threshold([0, 1], [0.1, 0.9], target)
+
+
+def test_recall_model_selection_maximizes_oof_precision_at_target():
+    labels = np.array([1, 1, 1, 1, 0, 0])
+    scores = {
+        "Lower precision": np.array([0.9, 0.8, 0.7, 0.4, 0.85, 0.1]),
+        "Higher precision": np.array([0.95, 0.9, 0.8, 0.3, 0.2, 0.1]),
+    }
+    cv_metrics = {
+        name: {"auprc": {"mean": 0.5}}
+        for name in scores
+    }
+
+    selected, candidates = select_model_at_recall(
+        cv_metrics, scores, labels, min_recall=0.75
+    )
+
+    assert selected == "Higher precision"
+    assert candidates[selected]["recall"] >= 0.75
+
+
+def test_applying_recall_policy_records_model_and_threshold_objectives():
+    labels = np.array([1, 1, 1, 1, 0, 0])
+    candidate_scores = {
+        "Lower precision": np.array([0.9, 0.8, 0.7, 0.4, 0.85, 0.1]),
+        "Higher precision": np.array([0.95, 0.9, 0.8, 0.3, 0.2, 0.1]),
+    }
+    oof = pd.DataFrame({
+        "row_index": np.arange(6),
+        "label": labels,
+        "score": candidate_scores["Higher precision"],
+        "fold": np.zeros(6, dtype=int),
+        "scaffold": [f"train-{index}" for index in range(6)],
+    })
+    artifact = {
+        "oof_predictions": oof,
+        "test_predictions": pd.DataFrame({
+            "row_index": [6, 7, 8, 9],
+            "label": [1, 1, 0, 0],
+            "score": [0.8, 0.4, 0.6, 0.1],
+            "scaffold": [f"test-{index}" for index in range(4)],
+        }),
+        "train_indices": np.arange(6),
+        "candidate_oof_scores": candidate_scores,
+        "cv_metrics": {
+            name: {"auprc": {"mean": 0.5}}
+            for name in candidate_scores
+        },
+        "model_name": "Higher precision",
+    }
+
+    updated = apply_threshold_policy(artifact, policy="recall", min_recall=0.75)
+
+    assert updated["threshold_policy"] == "recall"
+    assert updated["selection_metric"] == "precision_at_recall"
+    assert updated["model_selection_min_recall"] == 0.75
+    assert updated["model_selection_min_precision"] is None
+    assert updated["threshold_selection"]["precision"] == 1.0
+    assert updated["threshold_selection"]["recall"] == 1.0
+
+
 def test_failed_artifact_save_preserves_previous_file(tmp_path, monkeypatch):
     path = tmp_path / "model.joblib"
     save_artifact({"version": "original"}, path)
@@ -296,3 +377,29 @@ def test_tuning_training_persists_descriptor_schema(tmp_path, monkeypatch):
     assert artifact["include_descriptors"] is True
     assert artifact["representation_search"] is False
     assert artifact["threshold_selection"]["precision"] >= 0.1
+
+
+def test_feature_study_candidates_cover_requested_representations_and_ablations():
+    from src.feature_study import (
+        BASE_FEATURE_SET,
+        DESCRIPTOR_NAMES,
+        _candidate_features,
+    )
+
+    binary = np.zeros((2, 8), dtype=np.uint8)
+    counts = np.zeros((2, 8), dtype=np.int32)
+    descriptors = np.arange(12, dtype=np.float32).reshape(2, 6)
+    structural = np.ones((2, 3), dtype=np.float32)
+    candidates = dict(
+        _candidate_features(binary, counts, descriptors, structural)
+    )
+
+    assert candidates[BASE_FEATURE_SET].shape == (2, 14)
+    assert candidates["Binary Morgan only"].shape == (2, 8)
+    assert candidates["Six descriptors only"].shape == (2, 6)
+    assert candidates[
+        "Binary Morgan + six descriptors + three structural counts"
+    ].shape == (2, 17)
+    assert candidates["Count Morgan + six descriptors"].shape == (2, 14)
+    for descriptor in DESCRIPTOR_NAMES:
+        assert candidates[f"Without {descriptor}"].shape == (2, 13)

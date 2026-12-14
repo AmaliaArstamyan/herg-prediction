@@ -148,21 +148,65 @@ def select_precision_threshold(
     }
 
 
-def select_threshold(labels, scores, policy="precision", min_precision=0.9) -> dict:
+def select_recall_threshold(
+    labels: np.ndarray, scores: np.ndarray, min_recall: float = 0.9
+) -> dict:
+    """Maximize training OOF precision subject to a minimum recall target."""
+    if not np.isfinite(min_recall) or not 0 < min_recall <= 1:
+        raise ValueError("min_recall must be in (0, 1].")
+    precision, recall, thresholds = _threshold_curve(labels, scores)
+    feasible = np.flatnonzero(recall >= min_recall)
+    if not len(feasible):
+        raise ValueError(
+            f"No training OOF threshold reaches recall {min_recall:.1%}. "
+            "The target was not relaxed."
+        )
+    index = max(feasible, key=lambda i: (precision[i], recall[i], thresholds[i]))
+    p, r = float(precision[index]), float(recall[index])
+    return {
+        "threshold": float(thresholds[index]),
+        "criterion": "recall",
+        "min_recall": float(min_recall),
+        "source": "training_scaffold_oof",
+        "precision": p,
+        "recall": r,
+        "f1": 2 * p * r / (p + r) if p + r else 0.0,
+    }
+
+
+def select_threshold(
+    labels,
+    scores,
+    policy="precision",
+    min_precision=0.9,
+    min_recall=0.9,
+) -> dict:
     if policy == "precision":
         return select_precision_threshold(labels, scores, min_precision)
+    if policy == "recall":
+        return select_recall_threshold(labels, scores, min_recall)
     if policy == "f1":
         return select_f1_threshold(labels, scores)
-    raise ValueError("threshold_policy must be 'precision' or 'f1'.")
+    raise ValueError("threshold_policy must be 'precision', 'recall', or 'f1'.")
 
 
-def apply_threshold_policy(artifact: dict, policy="precision", min_precision=0.9) -> dict:
+def apply_threshold_policy(
+    artifact: dict,
+    policy="precision",
+    min_precision=0.9,
+    min_recall=0.9,
+) -> dict:
     """Reselect from saved training OOF scores; evaluate only after selection.
 
     Does not refit or modify the model, baseline results, or supplied artifact.
     """
     if "oof_predictions" not in artifact or "test_predictions" not in artifact:
         raise ValueError("Saved OOF/test scores are missing. Run make train first.")
+    if policy == "recall" and not artifact.get("candidate_oof_scores"):
+        raise ValueError(
+            "Saved candidate OOF scores are missing. Retrain with "
+            "--model-selection precision_at_recall before applying the recall policy."
+        )
     oof = artifact["oof_predictions"]
     if (not oof.row_index.is_unique
             or set(oof.row_index) != set(artifact["train_indices"])
@@ -170,7 +214,32 @@ def apply_threshold_policy(artifact: dict, policy="precision", min_precision=0.9
             or not oof.groupby("scaffold").fold.nunique().eq(1).all()
             or not set(oof.scaffold).isdisjoint(artifact["test_predictions"].scaffold)):
         raise ValueError("Invalid training OOF/test partition metadata.")
-    selection = select_threshold(oof.label, oof.score, policy, min_precision)
+    selection = select_threshold(
+        oof.label, oof.score, policy, min_precision, min_recall
+    )
+    result = dict(artifact)
+    if policy == "recall" and artifact.get("candidate_oof_scores"):
+        selected_model_name, candidate_selections = select_model_at_recall(
+            artifact["cv_metrics"],
+            artifact["candidate_oof_scores"],
+            oof.label.to_numpy(),
+            min_recall,
+        )
+        if selected_model_name != artifact["model_name"]:
+            raise ValueError(
+                f"The recall-target objective selects {selected_model_name!r}, "
+                "but the saved model is "
+                f"{artifact['model_name']!r}. Retrain with "
+                "--model-selection precision_at_recall before applying this policy."
+            )
+        selection = candidate_selections[selected_model_name]
+        result.update(
+            {
+                "selection_metric": "precision_at_recall",
+                "model_selection_min_recall": float(min_recall),
+                "candidate_thresholds": candidate_selections,
+            }
+        )
     test = artifact["test_predictions"].copy()
     prediction = (test.score.to_numpy() >= selection["threshold"]).astype(np.int8)
     test["threshold_prediction"] = prediction
@@ -179,8 +248,14 @@ def apply_threshold_policy(artifact: dict, policy="precision", min_precision=0.9
         "precision": float(precision_score(test.label, prediction, zero_division=0)),
         "recall": float(recall_score(test.label, prediction, zero_division=0)),
     })
-    result = dict(artifact)
     result.update({
+        "threshold_policy": policy,
+        "model_selection_min_precision": (
+            float(min_precision) if policy == "precision" else None
+        ),
+        "model_selection_min_recall": (
+            float(min_recall) if policy == "recall" else None
+        ),
         "decision_threshold": selection["threshold"],
         "threshold_selection": selection,
         "test_predictions": test,
@@ -213,6 +288,31 @@ def select_model_at_precision(cv_metrics, oof_scores, labels, min_precision=0.9)
     selected = max(feasible, key=lambda name: (
         candidates[name]["recall"], cv_metrics[name]["auprc"]["mean"], name
     ))
+    return selected, candidates
+
+
+def select_model_at_recall(cv_metrics, oof_scores, labels, min_recall=0.9):
+    """Select the candidate with highest OOF precision at the recall target."""
+    candidates = {}
+    for name, scores in oof_scores.items():
+        try:
+            candidates[name] = select_recall_threshold(labels, scores, min_recall)
+        except ValueError as error:
+            if "No training OOF threshold" not in str(error):
+                raise
+            candidates[name] = {"feasible": False, "reason": str(error)}
+    feasible = [name for name, result in candidates.items() if "threshold" in result]
+    if not feasible:
+        raise ValueError("No candidate meets the training OOF recall target.")
+    selected = max(
+        feasible,
+        key=lambda name: (
+            candidates[name]["precision"],
+            candidates[name]["recall"],
+            cv_metrics[name]["auprc"]["mean"],
+            name,
+        ),
+    )
     return selected, candidates
 
 
@@ -311,9 +411,10 @@ def train_from_csv(
     test_size: float = 0.2,
     random_state: int = 42,
     cv_folds: int = CV_FOLDS,
-    threshold_policy: str = "precision",
+    threshold_policy: str = "recall",
     min_precision: float = 0.9,
-    model_selection: str = "auprc",
+    min_recall: float = 0.9,
+    model_selection: str = "auto",
     expanded_search: bool = False,
     representation_search: bool = False,
     tuning_search: bool = False,
@@ -321,16 +422,28 @@ def train_from_csv(
     if sum([expanded_search, representation_search, tuning_search]) > 1:
         raise ValueError("Choose only one search mode: expanded, representation, or tuning.")
     include_descriptors = representation_search or tuning_search
-    if threshold_policy not in {"precision", "f1"}:
-        raise ValueError("threshold_policy must be 'precision' or 'f1'.")
+    if threshold_policy not in {"precision", "recall", "f1"}:
+        raise ValueError("threshold_policy must be 'precision', 'recall', or 'f1'.")
     if not np.isfinite(min_precision) or not 0 < min_precision <= 1:
         raise ValueError("min_precision must be in (0, 1].")
+    if not np.isfinite(min_recall) or not 0 < min_recall <= 1:
+        raise ValueError("min_recall must be in (0, 1].")
     if model_selection == "auto":
-        model_selection = "recall_at_precision" if threshold_policy == "precision" else "auprc"
-    if model_selection not in {"auprc", "recall_at_precision"}:
-        raise ValueError("model_selection must be auto, auprc, or recall_at_precision.")
-    if model_selection == "recall_at_precision" and threshold_policy != "precision":
-        raise ValueError("recall_at_precision selection requires the precision threshold policy.")
+        if threshold_policy == "precision":
+            model_selection = "recall_at_precision"
+        elif threshold_policy == "recall":
+            model_selection = "precision_at_recall"
+        else:
+            model_selection = "auprc"
+    if model_selection not in {
+        "auprc",
+        "recall_at_precision",
+        "precision_at_recall",
+    }:
+        raise ValueError(
+            "model_selection must be auto, auprc, recall_at_precision, "
+            "or precision_at_recall."
+        )
     dataset = pd.read_csv(csv_path)
     missing_columns = {
         column
@@ -463,6 +576,10 @@ def train_from_csv(
         best_model_name, candidate_thresholds = select_model_at_precision(
             cv_metrics, oof_scores, labels_array[train_indices], min_precision
         )
+    elif model_selection == "precision_at_recall":
+        best_model_name, candidate_thresholds = select_model_at_recall(
+            cv_metrics, oof_scores, labels_array[train_indices], min_recall
+        )
     else:
         best_model_name = max(
             cv_metrics,
@@ -470,7 +587,7 @@ def train_from_csv(
         )
     threshold_selection = select_threshold(
         labels_array[train_indices], oof_scores[best_model_name],
-        threshold_policy, min_precision,
+        threshold_policy, min_precision, min_recall,
     )
     decision_threshold = threshold_selection["threshold"]
     logger.info("Selected from training OOF: %s, threshold %.6f", best_model_name, decision_threshold)
@@ -532,6 +649,8 @@ def train_from_csv(
         "positive_label": 1,
         "selection_metric": model_selection,
         "model_selection_min_precision": min_precision if model_selection == "recall_at_precision" else None,
+        "model_selection_min_recall": min_recall if model_selection == "precision_at_recall" else None,
+        "threshold_policy": threshold_policy,
         "candidate_thresholds": candidate_thresholds,
         "candidate_oof_scores": oof_scores,
         "expanded_search": expanded_search,

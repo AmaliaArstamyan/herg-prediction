@@ -27,9 +27,23 @@ def main() -> None:
     parser.add_argument("--model-path", default="models/herg_model.joblib")
     parser.add_argument("--test-size", type=float, default=0.2)
     parser.add_argument("--cv-folds", type=int, default=5)
-    parser.add_argument("--threshold-policy", choices=["precision", "f1"], default="precision")
+    parser.add_argument(
+        "--threshold-policy",
+        choices=["precision", "recall", "f1"],
+        default="recall",
+    )
     parser.add_argument("--min-precision", type=float, default=0.9)
-    parser.add_argument("--model-selection", choices=["auto", "auprc", "recall_at_precision"], default="auprc")
+    parser.add_argument("--min-recall", type=float, default=0.9)
+    parser.add_argument(
+        "--model-selection",
+        choices=[
+            "auto",
+            "auprc",
+            "recall_at_precision",
+            "precision_at_recall",
+        ],
+        default="auto",
+    )
     parser.add_argument("--expanded-search", action="store_true",
                         help="Compare five candidates, including RF/Extra Trees using 20%% of features per split.")
     parser.add_argument("--baseline-search", action="store_false", dest="expanded_search",
@@ -49,7 +63,12 @@ def main() -> None:
         artifact = joblib.load(args.model_path)
         if sha256(Path(args.csv_path).read_bytes()).hexdigest() != artifact.get("dataset_sha256"):
             parser.error("Dataset differs from the saved training run. Retrain first.")
-        artifact = apply_threshold_policy(artifact, args.threshold_policy, args.min_precision)
+        artifact = apply_threshold_policy(
+            artifact,
+            args.threshold_policy,
+            args.min_precision,
+            args.min_recall,
+        )
         save_artifact(artifact, args.model_path)
     else:
         artifact = train_from_csv(
@@ -61,6 +80,7 @@ def main() -> None:
             cv_folds=args.cv_folds,
             threshold_policy=args.threshold_policy,
             min_precision=args.min_precision,
+            min_recall=args.min_recall,
             model_selection=args.model_selection,
             expanded_search=args.expanded_search,
             representation_search=args.representation_search,
