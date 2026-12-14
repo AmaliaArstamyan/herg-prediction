@@ -71,11 +71,14 @@ model on test, then refits it on all rows and saves `models/herg_model.joblib`.
 The app loads that file when available. Without it, molecular exploration still
 works; without the CSV, manual SMILES entry remains available.
 
-The English/Russian/Armenian interface has four pages: model evaluation,
-feature-study results, project review against the presentation rubric, and
-molecule exploration. The molecule page has a searchable compound dropdown,
+The English/Russian/Armenian interface has four pages: project overview,
+model evaluation, feature-study results, and molecule exploration. The molecule
+page has a searchable compound dropdown,
 manual SMILES entry, molecular drawings, calculated properties, and predictions.
 The displayed score is a model estimate.
+
+The required one-page project write-up is in
+[PROJECT_WRITEUP.md](PROJECT_WRITEUP.md).
 
 ## Training data and quality
 
@@ -326,7 +329,7 @@ bonds. Older fingerprint-only artifacts remain supported.
 
 ## Validation and limitations
 
-`python -m pytest -q`: **57 passed** in the current local Python 3.12 environment.
+`python -m pytest -q`: **58 passed** in the current local Python 3.12 environment.
 Tests cover molecular features, partition separation,
 OOF-only policy selection, infeasible targets, model-selection objectives,
 artifact persistence and failed writes, inference with both feature schemas,
