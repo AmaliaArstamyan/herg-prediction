@@ -2752,8 +2752,9 @@ model_artifact = (
 if page == text["assessment_page"]:
     st.header(page)
     if model_artifact is None or "decision_threshold" not in model_artifact:
-        raise ValueError("The project review requires a trained model threshold.")
-    render_assessment_content(text, model_artifact["decision_threshold"])
+        st.warning(text["model_missing"])
+    else:
+        render_assessment_content(text, model_artifact["decision_threshold"])
 elif page in (text["evaluation_page"], text["feature_page"]):
     render_information_page(text, compounds, model_artifact, page)
 else:

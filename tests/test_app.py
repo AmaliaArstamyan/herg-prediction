@@ -424,6 +424,24 @@ def test_project_about_page_is_default_and_shows_full_armenian_overview(tmp_path
     assert any("0 — միայն ատոմը" in item.value for item in app.caption)
 
 
+def test_project_about_page_handles_missing_model(tmp_path):
+    source = Path("src/app.py").read_text(encoding="utf-8").replace(
+        'MODEL_PATH = Path(__file__).resolve().parents[1] / "models/herg_model.joblib"',
+        f"MODEL_PATH = Path({str(tmp_path / 'missing_model.joblib')!r})",
+    )
+    test_app_path = tmp_path / "test_app.py"
+    test_app_path.write_text(source, encoding="utf-8")
+    app = AppTest.from_file(str(test_app_path)).run(timeout=20)
+    app.selectbox[0].select("🇦🇲 Հայերեն").run(timeout=20)
+
+    assert not app.exception
+    assert any(item.value == "Նախագծի մասին" for item in app.radio)
+    assert any(
+        "Ուսուցանված մոդելը չի գտնվել" in item.value
+        for item in app.warning
+    )
+
+
 @pytest.mark.parametrize(
     "language,page_label",
     [

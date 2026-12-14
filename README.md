@@ -28,7 +28,7 @@ The following comparison uses the same held-out test compounds and the same
 The pinned dependencies target the project's Python 3.10 environment. The stack
 includes pandas, NumPy, SciPy, Matplotlib, scikit-learn, RDKit, Streamlit, Jupyter,
 PyArrow is pinned to a NumPy 1.x-compatible version for Streamlit's table
-rendering. Docker packaging is not implemented yet.
+rendering. Docker packaging is implemented for the Streamlit app.
 
 ```bash
 python3 -m venv .venv
@@ -118,6 +118,28 @@ VS Code, select `.venv/bin/python` as the kernel, and use **Run All** or
 
 ```bash
 .venv/bin/python -m jupyter notebook notebooks/01_data_exploration.ipynb
+```
+
+## Docker
+
+Build and run the app container:
+
+```bash
+docker compose up --build
+```
+
+Open `http://localhost:8501`. The compose file mounts `data/` and `models/`
+read-only, so a local dataset and trained artifact remain outside the image.
+Before model predictions are available, place
+`data/raw/herg_karim.csv` and `models/herg_model.joblib` in those directories.
+Without the model artifact, molecular drawings and descriptor calculations still
+work, while the project overview and model pages explain that the artifact is
+missing.
+
+Stop the container and remove its temporary resources:
+
+```bash
+docker compose down
 ```
 
 | Analysis | Armenian | English |
@@ -329,7 +351,7 @@ bonds. Older fingerprint-only artifacts remain supported.
 
 ## Validation and limitations
 
-`python -m pytest -q`: **58 passed** in the current local Python 3.12 environment.
+`python -m pytest -q`: **59 passed** in the current local Python 3.12 environment.
 Tests cover molecular features, partition separation,
 OOF-only policy selection, infeasible targets, model-selection objectives,
 artifact persistence and failed writes, inference with both feature schemas,
@@ -347,7 +369,8 @@ predictions for dataset compounds in the demo are not held-out evaluations.
 Higher precision does not make dataset labels more accurate or prove safety.
 This project is for educational and research purposes; predictions do not
 replace experimental validation or professional medical assessment. Docker
-packaging remains future work.
+packaging provides an application environment; it does not add experimental
+validation or data.
 
 ## External validation
 
